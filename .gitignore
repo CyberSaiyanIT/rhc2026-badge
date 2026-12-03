@@ -1,1 +1,7 @@
 /firmware/fw.img
+.DS_Store
+
+# extra/esphome: la configurazione e' tracciata, i segreti e i build no
+extra/esphome/secrets.yaml
+extra/esphome/.esphome/
+extra/esphome/build/
