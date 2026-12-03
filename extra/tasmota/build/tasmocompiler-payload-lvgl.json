@@ -1,0 +1,41 @@
+{
+  "version": { "tasmotaVersion": "development" },
+  "network": { "STA_SSID1": "", "STA_PASS1": "" },
+  "customParams": "// --- RomHack Camp 2026 badge ---\n// The NFC reader and the audio DAC sit on buses already declared in the\n// template; only the drivers are needed here.\n",
+  "features": {
+    "board": {
+      "name": "esp32s3",
+      "chip_type": "esp32",
+      "platformio_entries": {
+        "extends": "env:tasmota32_base",
+        "board": "esp32s3-qio_opi",
+        "build_flags": "${env:tasmota32_base.build_flags}",
+        "lib_extra_dirs": ["${env:tasmota32_base.lib_extra_dirs}"],
+        "lib_ignore": ["${env:tasmota32_base.lib_ignore}", "Micro-RTSP", "epdiy"]
+      },
+      "platformio_env_name": "tasmota32s3",
+      "defines": {}
+    },
+
+    "USE_I2S_AUDIO": true,
+    "USE_RC522": true,
+    "USE_RC522_DATA_FUNCTION": true,
+    "USE_RC522_TYPE_INFORMATION": true,
+
+    "USE_UNIVERSAL_DISPLAY": true,
+    "USE_DISPLAY": true,
+    "USE_BERRY": true,
+    "USE_UFILESYS": true,
+    "USE_SDCARD": true,
+    "USE_WS2812": true,
+    "USE_I2C": true,
+    "USE_SPI": true,
+
+    "USE_WEBCAM": false,
+    "USE_LVGL": true,
+    "USE_MATTER_DEVICE": false,
+    "USE_ZIGBEE": false,
+    "USE_BLE_ESP32": false,
+    "USE_MI_ESP32": false
+  }
+}

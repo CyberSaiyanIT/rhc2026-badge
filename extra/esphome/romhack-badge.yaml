@@ -1,0 +1,734 @@
+# ESPHome for the RomHack Camp 2026 badge
+#
+# Pinout taken from:
+#   - firmware/tactility/Devices/romhack2026-badge/romhack,1.0.dts   (authoritative source)
+#   - firmware/tactility/Devices/romhack2026-badge/docs/README.md    (table, with one error: see WS)
+#   - Devices/romhack2026-badge/Source/romhack_keypad.cpp            (button map)
+#   - Tactility/Source/service/neopixel/NeoPixel.cpp                 (LED pin and count)
+#
+# WARNING, READ README.md NEXT TO THIS FILE BEFORE FLASHING:
+# installing ESPHome overwrites the badge firmware, including the partition
+# table and NVS. The only way back is writing a full 16 MiB dump.
+#
+# STATUS: this is the configuration running on the badge, tested with ESPHome
+# 2026.11.1: display, all buttons, 22 LEDs, microSD, battery, NFC reader
+# (reads tag UIDs) and speaker. Headphones stay silent with headsets that have
+# a microphone: that is a limit of the jack, not of this configuration (see
+# ../HARDWARE.md).
+#
+# `esphome config` leaves two kinds of warnings, both expected, not errors:
+#
+#   - "GPIO0/3/45/46 is a strapping PIN": that is how the badge is wired (BOOT,
+#     LED data, I2S). The original firmware uses them the same way.
+#   - "Pin is not an internal GPIO, falling back to polling mode" on every
+#     button: ESPHome reads the expander over I2C at intervals. Its
+#     interrupt output is wired to GPIO8, but it isn't used here, nor by the
+#     badge's own driver, which also polls (50 ms debounce).
+#
+# Re-check with `esphome config romhack-badge.yaml` after every change:
+# ESPHome schemas change between versions.
+
+esphome:
+  name: badge-romhack2026
+  friendly_name: badge romhack2026
+  # OTA encryption (the `ota: encryption:` block) exists since ESPHome 2026.9.0
+  min_version: 2026.9.0
+  on_boot:
+    # The LED supplies sit behind two switches on the expander, and ESPHome has
+    # no devicetree-style "supply" concept: they must be turned on by hand.
+    # Order matters - first the 5V boost, then the LED rail.
+    - priority: 600
+      then:
+        - switch.turn_on: sw_boost_5v
+        - delay: 10ms
+        - switch.turn_on: sw_led_power
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    # Needed by the microSD. Recent ESPHome EXCLUDES unused built-in IDF
+    # components from the build: without these lines compilation fails first
+    # on "esp_vfs_fat.h: No such file or directory", then on
+    # "'CONFIG_SPIFFS_OBJ_NAME_LEN' was not declared".
+    advanced:
+      include_builtin_idf_components:
+        - fatfs
+        - sdmmc
+        - esp_driver_sdmmc
+        # spiffs is needed even though the SD card does not use it: the
+        # component sizes its path buffers with CONFIG_SPIFFS_OBJ_NAME_LEN,
+        # a macro of the spiffs component.
+        - spiffs
+      disable_fatfs: false
+
+# 8 MB in octal mode at 80 MHz, as in the badge's device.properties
+psram:
+  mode: octal
+  speed: 80MHz
+
+# The AW9523B is not an ESPHome core component: it needs this external one.
+# It is the single point of failure of the whole configuration - the expander
+# carries every button except BOOT, the display reset and three power rails.
+external_components:
+  - source: github://jenscski/esphome-components@main
+    components: [aw9523]
+  # MicroSD. Requires the `advanced:` block above, or it will not compile.
+  #   https://github.com/n-serrette/esphome_sd_card
+  - source: github://n-serrette/esphome_sd_card@main
+    components: [sd_mmc_card]
+
+logger:
+  # INFO, not ESPHome's default DEBUG. This is deliberate: at DEBUG every
+  # component reports every cycle, and with eleven polled buttons, the display
+  # and the NFC reader queried every second, the console scrolls too fast to
+  # read. All the ESP_LOGI calls in this file's lambdas still show, since INFO
+  # includes them.
+  #
+  # Worth knowing if you need a component's debug output: `level` is a CEILING,
+  # not a default. [D] lines are not even compiled in when the global level is
+  # INFO, so asking for DEBUG on a single tag is not enough: raise the global
+  # level and silence the others. Like this:
+  #
+  #   level: DEBUG
+  #   logs:
+  #     rc522: DEBUG
+  #     binary_sensor: WARN
+  #     sensor: WARN
+  #     display: WARN
+  level: INFO
+
+api:
+  encryption:
+    key: !secret badge_romhack2026__encryption_key
+
+ota:
+  - platform: esphome
+    # Intentionally empty: OTA encryption reuses the API key above (one key
+    # per device). Do not put a string here: it is a block, and a key
+    # different from the API one is rejected.
+    # Requires ESPHome >= 2026.9.0 (see min_version). Encrypted OTA updates
+    # have not been tested on the badge yet.
+    encryption:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: badge romhack20 Fallback Hotspot
+    password: !secret badge_romhack2026__ap_password
+
+# --------------------------------------------------------------------------- #
+# Buses
+# --------------------------------------------------------------------------- #
+
+i2c:
+  id: bus_i2c
+  sda: GPIO17
+  scl: GPIO16
+  frequency: 400kHz
+  # logs the addresses found at boot: 0x58 (expander) and 0x08 (audio codec)
+  # must show up
+  scan: true
+
+spi:
+  id: bus_spi
+  clk_pin: GPIO12
+  mosi_pin: GPIO11
+  miso_pin: GPIO13
+
+# Pin numbering: 0..7 = P0.0..P0.7, 8..15 = P1.0..P1.7.
+# Same convention as the Tactility driver (pin >= 8 -> port 1, pin % 8 -> bit),
+# so the devicetree numbers are reused unchanged.
+aw9523:
+  - id: expander
+    address: 0x58
+    # Read the input registers directly, as the badge driver does. With the
+    # latch enabled a glitch can stay latched and a button looks pressed
+    # forever.
+    latch_inputs: false
+
+# --------------------------------------------------------------------------- #
+# Switched power rails (all on the expander)
+# --------------------------------------------------------------------------- #
+
+switch:
+  - platform: gpio
+    id: sw_boost_5v
+    name: Boost 5V
+    icon: mdi:flash
+    # P1.2 - powers the LEDs and the amplifier
+    pin:
+      aw9523: expander
+      number: 10
+      mode:
+        output: true
+    restore_mode: ALWAYS_ON
+
+  - platform: gpio
+    id: sw_led_power
+    name: LED power
+    icon: mdi:led-strip-variant
+    # P1.7 - MOSFET on the NeoPixel strip, depends on the 5V boost
+    pin:
+      aw9523: expander
+      number: 15
+      mode:
+        output: true
+    restore_mode: ALWAYS_ON
+
+  - platform: gpio
+    id: sw_amp
+    name: Amplifier
+    icon: mdi:volume-high
+    # P0.7, active low (GPIO_FLAG_ACTIVE_LOW in the devicetree): it is the
+    # FM8002A shutdown pin. Off by default, turned on only to play sound.
+    pin:
+      aw9523: expander
+      number: 7
+      mode:
+        output: true
+      inverted: true
+    restore_mode: ALWAYS_OFF
+
+  - platform: gpio
+    id: sw_rfid
+    name: RFID power
+    icon: mdi:nfc
+    # P1.4 - the Ci522 reader. The devicetree gives it 50 ms of startup and
+    # requires at least 10 ms off between two power-ups.
+    #
+    # ALWAYS_ON because `rc522_spi` (at the end of the file) polls the reader
+    # every second: with the rail off every read times out. The symptom is a
+    # log full of "Communication with the MFRC522 might be down, reset in N",
+    # interleaved with "Soft reset" and a misleading "Device online" - that
+    # message is printed when the PowerDown bit reads zero, and an unpowered
+    # chip reads zero.
+    #
+    # If you re-enable the diagnostics block at the end of the file instead,
+    # set this back to ALWAYS_OFF: the button powers it only for the test.
+    pin:
+      aw9523: expander
+      number: 12
+      mode:
+        output: true
+    restore_mode: ALWAYS_ON
+
+# --------------------------------------------------------------------------- #
+# Display
+# --------------------------------------------------------------------------- #
+
+output:
+  - platform: ledc
+    id: out_backlight
+    pin: GPIO21
+    # period-ns = 33333 in the devicetree
+    frequency: 30000Hz
+
+display:
+  - platform: ili9xxx
+    id: screen
+    model: ILI9341
+    spi_id: bus_spi
+    cs_pin: GPIO15
+    dc_pin: GPIO9
+    # The panel reset is on expander P1.6. If the display does not start, see
+    # the power notes in README.md: the first thing to try is commenting out
+    # this reset_pin, since the ILI9341 has an internal power-on reset.
+    reset_pin:
+      aw9523: expander
+      number: 14
+      mode:
+        output: true
+    dimensions:
+      width: 320
+      height: 240
+    # swap-xy + mirror-x + mirror-y + bgr-order, as in the devicetree
+    transform:
+      swap_xy: true
+      mirror_x: true
+      mirror_y: true
+    color_order: bgr
+    invert_colors: false
+    # The devicetree asks for 60 MHz, but the ESP32-S3 SPI divides 80 MHz by an
+    # integer: 60 is not reachable and IDF rounds it. The board README says
+    # "SPI2 @ 80 MHz", hence 80. If the display flickers, drop to 40MHz.
+    data_rate: 80MHz
+    update_interval: 1s
+    pages:
+      - id: page_main
+        lambda: |-
+          it.fill(Color::BLACK);
+          it.print(8, 6, id(font_big), Color(0xFF, 0xFF, 0xFF), "ROMHACK BADGE");
+          it.printf(8, 44, id(font_small), Color(0x53, 0x70, 0x7E),
+                    "Battery: %.2f V", id(sens_battery).state);
+          it.printf(8, 70, id(font_small), Color(0x53, 0x70, 0x7E),
+                    "Button A: %s", id(key_a) ? "pressed" : "-");
+          it.print(8, 112, id(font_small), Color(0xE8, 0x54, 0x2C), "ESPHome");
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_big
+    size: 28
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 18
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: Backlight
+    output: out_backlight
+    restore_mode: ALWAYS_ON
+    default_transition_length: 200ms
+
+  # 22 WS2812 on GPIO3, GRB order. Four RMT blocks (192 symbols): the comment
+  # in the firmware explains that with fewer the refill ISR cannot keep up.
+  - platform: esp32_rmt_led_strip
+    id: leds
+    name: LED
+    pin: GPIO3
+    num_leds: 22
+    chipset: ws2812
+    channel_colors: GRB
+    rmt_symbols: 192
+    default_transition_length: 0s
+    effects:
+      - addressable_rainbow:
+          name: Rainbow
+      - addressable_scan:
+          name: Scan
+      - addressable_twinkle:
+          name: Twinkle
+      - pulse:
+
+# --------------------------------------------------------------------------- #
+# Buttons
+#
+# From the badge keypad (romhack_keypad.cpp), all active low:
+#   P0.0 = B      P0.1 = PLAY   P0.2 = RIGHT  P0.3 = DOWN
+#   P0.5 = LEFT   P0.6 = UP     P0.7 = amplifier (output, not a button)
+#   P1.0 = PREV   P1.1 = A
+#   P0.4 is not connected to any button.
+#   GPIO0 = NEXT  (also the BOOT strapping pin: intentional, see below)
+#
+# What they do in the original firmware, which the names do not tell you:
+#   B      -> LV_KEY_ENTER        i.e. confirm / OK
+#   A      -> "Toolbar Back", or LV_KEY_ESC while editing
+#   PREV   -> 0x20001  Media Prev
+#   PLAY   -> 0x20000  Media Play/Pause
+#   NEXT   -> 0x20002  Media Next     <- GPIO0
+#   up/down/left/right -> navigation, or LV_KEY_PREV/NEXT when not editing
+#
+# So the three Walkman-style transport buttons are PREV, PLAY and NEXT, and
+# NEXT shares its pin with BOOT. This is not a mistake in this configuration
+# or in the badge: it is how it is wired, and the firmware reads it exactly
+# that way (`if (gpio0_pressed) return 0x20002;`).
+# The side effect is that holding NEXT during a reset puts the chip into the
+# bootloader - which is also how the badge gets flashed.
+# --------------------------------------------------------------------------- #
+
+binary_sensor:
+  - platform: gpio
+    id: key_b
+    name: Button B (confirm)
+    pin: { aw9523: expander, number: 0, mode: { input: true }, inverted: true }
+    filters: [delayed_on_off: 20ms]
+
+  - platform: gpio
+    id: key_play
+    name: Button PLAY
+    pin: { aw9523: expander, number: 1, mode: { input: true }, inverted: true }
+    filters: [delayed_on_off: 20ms]
+
+  - platform: gpio
+    id: key_right
+    name: Button RIGHT
+    pin: { aw9523: expander, number: 2, mode: { input: true }, inverted: true }
+    filters: [delayed_on_off: 20ms]
+
+  - platform: gpio
+    id: key_down
+    name: Button DOWN
+    pin: { aw9523: expander, number: 3, mode: { input: true }, inverted: true }
+    filters: [delayed_on_off: 20ms]
+
+  - platform: gpio
+    id: key_left
+    name: Button LEFT
+    pin: { aw9523: expander, number: 5, mode: { input: true }, inverted: true }
+    filters: [delayed_on_off: 20ms]
+
+  - platform: gpio
+    id: key_up
+    name: Button UP
+    pin: { aw9523: expander, number: 6, mode: { input: true }, inverted: true }
+    filters: [delayed_on_off: 20ms]
+
+  - platform: gpio
+    id: key_prev
+    name: Button PREV
+    pin: { aw9523: expander, number: 8, mode: { input: true }, inverted: true }
+    filters: [delayed_on_off: 20ms]
+
+  - platform: gpio
+    id: key_a
+    name: Button A (back)
+    pin: { aw9523: expander, number: 9, mode: { input: true }, inverted: true }
+    filters: [delayed_on_off: 20ms]
+    # example: toggles the LEDs
+    on_press:
+      - light.toggle: leds
+
+  - platform: gpio
+    id: key_next
+    name: Button NEXT
+    # GPIO0: the transport NEXT button, and also the BOOT strapping pin.
+    # Read it, never drive it.
+    pin:
+      number: GPIO0
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters: [delayed_on_off: 20ms]
+
+  # Expander P1.3, low when the microSD is inserted
+  - platform: gpio
+    id: sd_present
+    name: MicroSD inserted
+    device_class: presence
+    pin: { aw9523: expander, number: 11, mode: { input: true }, inverted: true }
+
+# --------------------------------------------------------------------------- #
+# Battery
+#
+# The devicetree uses ADC1 channel 5, which on the ESP32-S3 is GPIO6, with
+# 2.5 dB attenuation (~1.25 V full scale) and a divider with a 4.252
+# multiplier.
+# --------------------------------------------------------------------------- #
+
+sensor:
+  - platform: adc
+    id: sens_battery
+    name: Battery voltage
+    pin: GPIO6
+    attenuation: 2.5db
+    update_interval: 30s
+    unit_of_measurement: V
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    filters:
+      - multiply: 4.252
+      - sliding_window_moving_average:
+          window_size: 5
+          send_every: 5
+
+  - platform: template
+    name: Battery level
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 30s
+    # Rough estimate for a single-cell LiPo: 3.30 V empty, 4.20 V full.
+    lambda: |-
+      float v = id(sens_battery).state;
+      if (isnan(v)) return {};
+      float pct = (v - 3.30f) / (4.20f - 3.30f) * 100.0f;
+      return pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+
+  - platform: wifi_signal
+    name: WiFi signal
+    update_interval: 60s
+
+text_sensor:
+  - platform: version
+    name: ESPHome version
+
+  # Filled in by the `rc522_spi` automations at the end of the file.
+  - platform: template
+    id: last_tag
+    name: Last NFC tag
+    icon: mdi:nfc-variant
+    update_interval: never
+
+# --------------------------------------------------------------------------- #
+# Audio
+#
+# ES8156 codec on I2C (0x08) + I2S0. Caution: the board README says "WS=44",
+# but the devicetree uses GPIO46 - and GPIO44 is the chip select of the RFID
+# reader on the same SPI bus. This file follows the devicetree.
+#
+# This is the least verified part of this configuration: validate with
+# `esphome config` and, if the speaker stays silent, check the schema of your
+# ESPHome version.
+# --------------------------------------------------------------------------- #
+
+i2s_audio:
+  - id: i2s_out
+    i2s_lrclk_pin: GPIO46
+    i2s_bclk_pin: GPIO43
+    i2s_mclk_pin: GPIO10
+
+audio_dac:
+  - platform: es8156
+    id: codec
+    i2c_id: bus_i2c
+    address: 0x08
+
+speaker:
+  - platform: i2s_audio
+    id: spk_i2s
+    i2s_audio_id: i2s_out
+    i2s_dout_pin: GPIO45
+    dac_type: external
+    audio_dac: codec
+    sample_rate: 48000
+    bits_per_sample: 16bit
+    channel: stereo
+
+  # The media_player requires two distinct source speakers - one for music and
+  # one for announcements - which the mixer sums onto the single I2S output.
+  - platform: mixer
+    id: spk_mixer
+    output_speaker: spk_i2s
+    source_speakers:
+      - id: spk_media
+      - id: spk_announce
+      # Third source, dedicated to `rtttl` below. It must be separate: the
+      # media_player owns the other two, and two owners of the same speaker
+      # step on each other.
+      - id: spk_beep
+
+media_player:
+  - platform: speaker
+    id: player
+    name: Speaker
+    volume_initial: 40%
+    # Since 2025.x the media_player wants pipelines, not a bare `speaker:`
+    media_pipeline:
+      speaker: spk_media
+      format: MP3
+    announcement_pipeline:
+      speaker: spk_announce
+      format: MP3
+    # The amplifier is off by default: it is turned on only while playing.
+    on_play:
+      - switch.turn_on: sw_amp
+    on_idle:
+      - delay: 2s
+      - switch.turn_off: sw_amp
+
+# --------------------------------------------------------------------------- #
+# The quickest audio test: rtttl
+#
+# rtttl is the Nokia monophonic ringtone format: a string of notes synthesized
+# on the device. No files, no HTTP server, no TTS, nothing to install - it is
+# in the ESPHome core. Two buttons in Home Assistant tell you whether the
+# ES8156 -> I2S -> FM8002A chain works.
+#
+# A two-octave C major scale is the right test: fifteen distinct, rising
+# notes. If they sound out of tune or too low/high, the problem is the sample
+# rate or the I2S clock, not the codec. If you hear hiss but no notes, it is
+# the MCLK (GPIO10). If you hear nothing, it is the amplifier or the 5V boost.
+#
+# Two octaves rather than one for a measurable reason: the 22 uF capacitors in
+# series with the headphone jack form a high-pass filter whose cutoff depends
+# on the headphone impedance - ~226 Hz at 32 ohm, ~452 Hz at 16 ohm, ~29 Hz at
+# 250 ohm. The scale runs from C4 (262 Hz, the lowest ESPHome's rtttl allows:
+# `MIN_OCTAVE = 4`) to C6 (1047 Hz), so with low-impedance earbuds **the first
+# notes sound fainter than the last ones, while on the speaker they do not**.
+# That is the cutoff slope, audible by ear. With 250 ohm studio headphones the
+# effect is gone, but the overall volume is even lower.
+# --------------------------------------------------------------------------- #
+
+rtttl:
+  id: beeper
+  speaker: spk_beep
+  gain: 60%
+  on_finished_playback:
+    - delay: 500ms
+    - switch.turn_off: sw_amp
+
+button:
+  - platform: template
+    name: Test speaker
+    icon: mdi:volume-high
+    on_press:
+      # The 5V boost powers the amplifier: without it the DAC plays into the void.
+      - switch.turn_on: sw_boost_5v
+      - switch.turn_on: sw_amp
+      - delay: 50ms
+      - rtttl.play: "scale:d=8,o=4,b=200:c,d,e,f,g,a,b,c5,d5,e5,f5,g5,a5,b5,c6"
+
+  - platform: template
+    name: Test headphones
+    icon: mdi:headphones
+    # The amplifier stays OFF, and that is not a guess: the schematic shows the
+    # jack does not go through it. J5 takes ES_ROUTP and ES_LOUTP straight from
+    # the DAC outputs, through two 22 uF capacitors (C37 and C40); the FM8002A
+    # only drives SPK+/SPK-. Turning it off just keeps the speaker from
+    # deafening you while you listen on headphones.
+    #
+    # Volume goes to maximum on purpose: those outputs are line level, with no
+    # headphone amplifier behind them.
+    #
+    # With headsets that have a microphone (4-pole plug) nothing is heard: the
+    # jack's ground does not reach the headset's common return, so the mono
+    # signal, identical on both channels, cancels out. Measured and explained
+    # in ../HARDWARE.md (Headphones).
+    on_press:
+      - switch.turn_on: sw_boost_5v
+      - switch.turn_off: sw_amp
+      - audio_dac.set_volume:
+          id: codec
+          volume: 100%
+      - speaker.volume_set:
+          id: spk_i2s
+          volume: 100%
+      - delay: 50ms
+      - rtttl.play: "scale:d=8,o=4,b=200:c,d,e,f,g,a,b,c5,d5,e5,f5,g5,a5,b5,c6"
+
+# --------------------------------------------------------------------------- #
+# MicroSD
+#
+# 1-bit SDMMC. Works: it compiles and shows up in Home Assistant. The external
+# component is declared at the top of the file and depends on the `advanced:`
+# block under `esp32: framework:` - without it, it does not compile.
+# --------------------------------------------------------------------------- #
+
+sd_mmc_card:
+  id: sdcard
+  mode_1bit: true
+  clk_pin: GPIO4
+  cmd_pin: GPIO5
+  data0_pin: GPIO7
+
+# --------------------------------------------------------------------------- #
+# Ci522 reader DIAGNOSTICS: reads the version register by hand
+#
+# It answers a single question: does the chip respond on the bus, yes or no?
+# `rc522_spi` cannot tell, because its "Device online" is printed even with
+# the reader powered off (it only checks that a bit reads zero, and a dead
+# chip reads zero).
+#
+# WARNING, two things when uncommenting this block:
+#  1. **comment out `rc522_spi` below.** Two components cannot own the same
+#     chip select: they fight over the bus and the results mean nothing.
+#  2. **move the `button:` below into the one in the audio section**, do not
+#     leave two: two `button:` keys in the same file is invalid YAML, and the
+#     error ESPHome returns (`Duplicate key "button"`) is not easy to trace
+#     back to the cause.
+#
+# MFRC522 SPI protocol, to follow what the lambda does:
+#   address byte = (register << 1) & 0x7E, with bit 7 set to 1 to read and to
+#   0 to write. Then one data byte (0x00 is sent when reading).
+# --------------------------------------------------------------------------- #
+
+# spi_device:
+#   - id: ci522_raw
+#     spi_id: bus_spi
+#     cs_pin: GPIO44
+#     # the MFRC522 wants SPI mode 0 and tolerates up to 10 MHz: 1 MHz is safe
+#     spi_mode: 0
+#     data_rate: 1MHz
+#     bit_order: msb_first
+#
+# button:
+#   - platform: template
+#     name: Ci522 diagnostics
+#     on_press:
+#       # the reader needs 50 ms after the rail powers up
+#       - switch.turn_on: sw_rfid
+#       - delay: 60ms
+#       - lambda: |-
+#           auto rd = [](uint8_t reg) -> uint8_t {
+#             uint8_t addr = ((reg << 1) & 0x7E) | 0x80;   // bit7 = 1: read
+#             id(ci522_raw).enable();
+#             id(ci522_raw).transfer_byte(addr);
+#             uint8_t v = id(ci522_raw).transfer_byte(0x00);
+#             id(ci522_raw).disable();
+#             return v;
+#           };
+#           auto wr = [](uint8_t reg, uint8_t val) {
+#             uint8_t addr = (reg << 1) & 0x7E;            // bit7 = 0: write
+#             id(ci522_raw).enable();
+#             id(ci522_raw).transfer_byte(addr);
+#             id(ci522_raw).transfer_byte(val);
+#             id(ci522_raw).disable();
+#           };
+#
+#           // VersionReg: 0x91 and 0x92 are the two revisions of the genuine
+#           // MFRC522. Clones answer differently (the FM17522 is often 0x88).
+#           // Any stable value other than 0x00 and 0xFF means the chip talks.
+#           uint8_t ver = rd(0x37);
+#           ESP_LOGI("ci522", "VersionReg (0x37) = 0x%02X", ver);
+#
+#           // A few surrounding registers, to see whether the picture is
+#           // consistent or everything reads the same (symptom of a dead bus).
+#           ESP_LOGI("ci522", "CommandReg  (0x01) = 0x%02X", rd(0x01));
+#           ESP_LOGI("ci522", "ComIEnReg   (0x02) = 0x%02X", rd(0x02));
+#           ESP_LOGI("ci522", "Status1Reg  (0x07) = 0x%02X", rd(0x07));
+#           ESP_LOGI("ci522", "FIFOLevel   (0x0A) = 0x%02X", rd(0x0A));
+#           ESP_LOGI("ci522", "TxControl   (0x14) = 0x%02X", rd(0x14));
+#
+#           // The test that really matters: write and read back. TReloadRegL
+#           // is R/W and harmless while the chip is idle. If this passes,
+#           // register access works and rc522_spi is worth trying.
+#           uint8_t saved = rd(0x2D);
+#           wr(0x2D, 0xA5); uint8_t a = rd(0x2D);
+#           wr(0x2D, 0x5A); uint8_t b = rd(0x2D);
+#           wr(0x2D, saved);
+#           ESP_LOGI("ci522", "loopback 0x2D: wrote A5 read %02X, wrote 5A read %02X", a, b);
+#
+#           if (ver == 0x00 || ver == 0xFF) {
+#             ESP_LOGE("ci522", "No response: check power (P1.4), CS on GPIO44 or SPI wiring.");
+#           } else if (a == 0xA5 && b == 0x5A) {
+#             ESP_LOGI("ci522", "The chip responds and register access works.");
+#             if (ver == 0x91 || ver == 0x92) {
+#               ESP_LOGI("ci522", "VersionReg matches the MFRC522: rc522_spi should work.");
+#             } else {
+#               ESP_LOGW("ci522", "VersionReg is not 0x91/0x92: clone. Basic registers respond, but rc522_spi may stumble later.");
+#             }
+#           } else {
+#             ESP_LOGE("ci522", "Reads but does not read back what it writes: clock too high, wrong SPI mode, or bus shared with the display.");
+#           }
+
+# --------------------------------------------------------------------------- #
+# RFID reader
+#
+# The chip is a **CI522** (per the BOM, designator U4), not an MFRC522.
+# But the diagnostics above, run on the badge, returned:
+#
+#   VersionReg (0x37) = 0x92     <- MFRC522 revision 2.0
+#   loopback 0x2D: wrote A5 read A5, wrote 5A read 5A
+#
+# i.e. the Ci522 does not merely resemble the MFRC522: it replicates its
+# register map and identifies as one. That is also why the original firmware
+# drives it with `nxp_mfrc522.h`. So `rc522_spi` is fine.
+#
+# Two things to watch:
+#  - `sw_rfid` must stay ALWAYS_ON, otherwise every read times out;
+#  - this block and the diagnostics above CANNOT be enabled together, because
+#    they would fight over the GPIO44 chip select.
+# --------------------------------------------------------------------------- #
+
+rc522_spi:
+  - id: nfc
+    cs_pin: GPIO44
+    spi_id: bus_spi
+    update_interval: 1s
+    on_tag:
+      - logger.log:
+          format: "NFC tag: %s"
+          args: ['x.c_str()']
+      - text_sensor.template.publish:
+          id: last_tag
+          state: !lambda 'return x;'
+    on_tag_removed:
+      - text_sensor.template.publish:
+          id: last_tag
+          state: "-"
