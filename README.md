@@ -90,6 +90,15 @@ sudo mkfs.fat -F 32 /dev/sdX1
 └── retro-go/     saves, config, themes
 ```
 
+## Community apps
+
+Apps made by the community for the badge. They are not part of this firmware:
+each one says how to install it on its own page.
+
+| App | |
+| --- | --- |
+| [DEEP PACKET](https://github.com/Metro-Olografix/deeppacket-rhc2026) | An original formation shooter in the spirit of the old arcade cabinets, by NeURo / Metro Olografix. Played with the badge turned 90° clockwise. |
+
 ## Acknowledgements
 
 The badge firmware is based on:
