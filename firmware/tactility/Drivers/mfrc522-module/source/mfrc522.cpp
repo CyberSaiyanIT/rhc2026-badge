@@ -549,6 +549,141 @@ static error_t picc_halt(Mfrc522Internal* internal) {
     return (status == ERROR_TIMEOUT) ? ERROR_NONE : ERROR_RESOURCE;
 }
 
+// Works the tag's type out from SAK (ISO 14443-3 and NXP application notes). Only the finished
+// select's SAK is meaningful, so cascade bit 0x04 must already be clear by here.
+static Mfrc522CardType classify(uint8_t sak) {
+    if (sak & 0x20) return MFRC522_CARD_ISO14443_4; // DESFire, JCOP, etc.
+    switch (sak) {
+        case 0x09: return MFRC522_CARD_MIFARE_MINI;
+        case 0x08:
+        case 0x88: return MFRC522_CARD_MIFARE_CLASSIC_1K;
+        case 0x18: return MFRC522_CARD_MIFARE_CLASSIC_4K;
+        case 0x00: return MFRC522_CARD_MIFARE_UL_NTAG; // Type 2
+        default:   return MFRC522_CARD_UNKNOWN;
+    }
+}
+
+// Dumps a Type 2 tag's pages into info->dump, starting at page 0, stopping at the first page that
+// will not read or at the buffer's end. READ answers four pages at a time.
+static void dump_type2(Mfrc522Internal* internal, Mfrc522CardInfo* info) {
+    info->dump_block_size = 4;
+    info->dump_first_block = 0;
+    uint8_t page = 0;
+    while (info->dump_len + 16 <= MFRC522_DUMP_MAX_BYTES) {
+        uint8_t block[16];
+        if (picc_read_16_bytes(internal, page, block) != ERROR_NONE) {
+            break;
+        }
+        memcpy(info->dump + info->dump_len, block, 16);
+        info->dump_len += 16;
+        page += 4;
+    }
+}
+
+// Reads the NDEF Text record of a Type 2 tag straight from a dump that already covers the
+// capability container (page 3) and the data area (from page 4).
+static void parse_type2_ndef(Mfrc522CardInfo* info) {
+    if (info->dump_len < 16 * 2) return;        // need at least the CC and the first data page
+    if (info->dump[12] != 0xE1) return;         // CC magic: not NDEF-formatted
+    size_t available = static_cast<size_t>(info->dump[14]) * 8;
+    size_t have = info->dump_len - 16;          // data area starts at page 4 = offset 16
+    if (available > have) available = have;
+    if (ndef_parse_text_record(info->dump + 16, available, info->ndef_text, sizeof(info->ndef_text))) {
+        info->ndef_present = true;
+    }
+}
+
+// Best-effort dump of a MIFARE Classic with the standard keys: the data blocks of every sector it
+// can authenticate (transport key first, then the NDEF application key). A sector it cannot open is
+// skipped. Crypto1 breaks on a failed auth, so the tag is re-selected between sectors.
+static void dump_classic(Mfrc522Internal* internal, Mfrc522CardInfo* info, uint8_t sector_count) {
+    static const uint8_t* keys[2] = { MIFARE_TRANSPORT_KEY_A, MIFARE_NDEF_KEY_A };
+    info->dump_block_size = 16;
+    info->dump_first_block = 0;
+    for (uint8_t sector = 0; sector < sector_count; sector++) {
+        const uint8_t first_block = sector * MIFARE_CLASSIC_BLOCKS_PER_SECTOR;
+        bool opened = false;
+        for (int k = 0; k < 2 && !opened; k++) {
+            if (mifare_authenticate(internal, first_block, keys[k], info->uid, info->uid_len) == ERROR_NONE) {
+                opened = true;
+            } else {
+                // A failed auth leaves the reader's crypto engine unusable; recover before retrying.
+                mifare_stop_crypto1(internal);
+                uint8_t atqa[2];
+                if (picc_request(internal, PICC_CMD_WUPA, atqa) != ERROR_NONE) return;
+                uint8_t sak = 0; size_t ul = 0; uint8_t u[10];
+                if (picc_select(internal, u, &ul, &sak) != ERROR_NONE) return;
+            }
+        }
+        if (!opened) continue;
+        for (uint8_t b = 0; b < MIFARE_CLASSIC_DATA_BLOCKS_PER_SECTOR; b++) {
+            if (info->dump_len + 16 > MFRC522_DUMP_MAX_BYTES) break;
+            uint8_t block[16];
+            if (picc_read_16_bytes(internal, first_block + b, block) == ERROR_NONE) {
+                memcpy(info->dump + info->dump_len, block, 16);
+                info->dump_len += 16;
+            }
+        }
+        mifare_stop_crypto1(internal);
+        uint8_t atqa[2];
+        if (picc_request(internal, PICC_CMD_WUPA, atqa) != ERROR_NONE) return;
+        uint8_t sak = 0; size_t ul = 0; uint8_t u[10];
+        if (picc_select(internal, u, &ul, &sak) != ERROR_NONE) return;
+    }
+}
+
+extern "C" bool mfrc522_read_card(struct Device* dev, Mfrc522CardInfo* info) {
+    if (!dev || !device_get_driver_data(dev) || !info) return false;
+    auto* internal = static_cast<Mfrc522Internal*>(device_get_driver_data(dev));
+    memset(info, 0, sizeof(*info));
+
+    if (spi_controller_lock_bus_of(dev) != ERROR_NONE) {
+        return false;
+    }
+
+    bool found = false;
+    uint8_t atqa[2];
+    if (picc_request(internal, PICC_CMD_REQA, atqa) == ERROR_NONE) {
+        info->atqa[0] = atqa[0];
+        info->atqa[1] = atqa[1];
+        uint8_t sak = 0;
+        if (picc_select(internal, info->uid, &info->uid_len, &sak) == ERROR_NONE) {
+            found = true;
+            info->sak = sak;
+            info->type = classify(sak);
+            switch (info->type) {
+                case MFRC522_CARD_MIFARE_UL_NTAG:
+                    dump_type2(internal, info);
+                    parse_type2_ndef(info);
+                    break;
+                case MFRC522_CARD_MIFARE_CLASSIC_1K:
+                    if (mifare_classic_read_ndef_text(internal, info->uid, info->uid_len,
+                                                      info->ndef_text, sizeof(info->ndef_text))) {
+                        info->ndef_present = true;
+                    }
+                    mifare_stop_crypto1(internal);
+                    // Re-select: the NDEF walk above left crypto1 and the tag state spent.
+                    if (picc_request(internal, PICC_CMD_WUPA, atqa) == ERROR_NONE) {
+                        size_t ul = 0; uint8_t u[10]; uint8_t s2 = 0;
+                        if (picc_select(internal, u, &ul, &s2) == ERROR_NONE) {
+                            dump_classic(internal, info, MIFARE_CLASSIC_SECTOR_COUNT);
+                        }
+                    }
+                    break;
+                case MFRC522_CARD_MIFARE_CLASSIC_4K:
+                    dump_classic(internal, info, 40);
+                    break;
+                default:
+                    break; // ISO 14443-4 / unknown: UID only
+            }
+        }
+        picc_halt(internal);
+    }
+
+    spi_controller_unlock_bus_of(dev);
+    return found;
+}
+
 extern "C" bool mfrc522_read_uid(struct Device* dev, uint8_t* uid_out, size_t* len) {
     if (!dev || !device_get_driver_data(dev)) return false;
     auto* internal = static_cast<Mfrc522Internal*>(device_get_driver_data(dev));
